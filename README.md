@@ -4,9 +4,11 @@ Measure what your agent actually does: accuracy, silent errors and cost per succ
 not tune on.
 
 ```
-$ python3 eval_harness.py --casos casos.jsonl --modo http --url $URL --modelo $MODEL --holdout 0.3
-casos: 60 | acerto: 71.7% | erro silencioso: 6.7% | falha técnica: 0 | custo: US$ 0.0481
-  ajuste: 73.8% (42) · holdout: 66.7% (18)
+$ python3 eval_harness.py --cases example-cases.jsonl --mode mock --repeat 2
+cases: 12 | accuracy: 66.7% | silent errors: 0.0% | technical failures: 0 | cost: US$ 0.0048
+  tuning: 66.7% (9) | holdout: 66.7% (3)
+  stability: accuracy varies 23.6 points between runs
+  class billing        accuracy 100.0% | silent  0.0% | n=2
 ```
 
 ## Why this exists
@@ -18,52 +20,58 @@ The eval was not broken. It was measuring the cases the team could see while the
 stopped being the ones they had adjusted for, the agent stopped being right.
 
 Observability tells you the agent is alive. It does not tell you it is correct. In the same period, 89% of teams
-reported having observability, and only 37% evaluated real traffic (LangChain, 1,340 responses).
+reported having observability and only 37% evaluated real traffic (LangChain, 1,340 responses).
 
 ## What it measures
 
 | Number | Meaning |
 |---|---|
-| **accuracy** | the answer matches the expected answer, by a rule you declare |
+| **accuracy** | the answer matches the expected behavior, by a rule you declare |
 | **silent errors** | the agent answered, looked right, and did not match. The failure nobody reports |
 | **cost per success** | dollars per task the agent actually got right, not per call |
+| **stability** | how much accuracy moves between runs, because agents are not deterministic |
 
-And it splits `ajuste` from `holdout`: the cases you tune on and the cases you don't. If the two diverge by more
-than 15 points, the framework tells you the gain is probably overfitting.
+The case set is split into **tuning** and **holdout** before you touch anything. If the two diverge by more than 15
+points, the report tells you the gain is probably overfitting.
+
+## What is here, free
+
+| File | What it does |
+|---|---|
+| `eval_harness.py` | runs the cases, splits the holdout, measures accuracy, silent errors, cost and stability |
+| `example-cases.jsonl` | 12 example cases to learn the format |
+| `tests/` | the harness own test suite, 10 tests |
+| `.github/workflows/eval.yml` | template to run the eval on every pull request |
+
+## What the paid kit adds
+
+60 labeled cases across 6 classes (billing, cancellation, logistics, exchange, commercial, escalation), the
+one-page report generator in markdown and HTML, a sample report produced by the harness, a pricing file for your
+provider, the two-hour runbook and email support for install issues. Link in the repository description.
 
 ## Quickstart
 
 ```bash
-git clone <this repo>
-cd agent-eval-kit
-python3 eval_harness.py --casos casos-exemplo.jsonl --modo mock
+python3 eval_harness.py --cases example-cases.jsonl --mode mock --repeat 2
 ```
 
-`mock` runs a simulated agent so you can see the output before connecting anything.
+`mock` runs a simulated agent, so you see the output before connecting anything.
 
-Connect your agent (any OpenAI-compatible endpoint):
+Connect your agent, any OpenAI-compatible endpoint:
 
 ```bash
-export AGENTE_CHAVE=...
-python3 eval_harness.py --casos casos-exemplo.jsonl --modo http \
-  --url https://your-endpoint/v1/chat/completions \
-  --modelo your-model \
-  --holdout 0.3 --saida relatorio
+export AGENT_KEY=...
+python3 eval_harness.py --cases my-cases.jsonl --mode http \
+  --url https://your-endpoint/v1/chat/completions --model your-model \
+  --holdout 0.3 --repeat 2 --output report.json
 ```
 
 Case format, one per line:
 
 ```json
-{"id":"c1","entrada":"what the customer wrote","esperado":"the correct answer",
- "aceita":["another acceptable wording"],"classe":"billing"}
+{"id":"c1","input":"what the customer wrote","expected":"the correct behavior",
+ "accepted":["another acceptable wording"],"class":"billing"}
 ```
-
-## What is free and what is paid
-
-This repo is MIT and includes the runner and 12 example cases.
-
-The paid kit adds: 60 labeled cases across 6 error classes, the one-page report generator, the 2-hour runbook, a
-12-minute screencast and email support for install issues. Link in the repo description.
 
 ## What it does not do
 
@@ -73,4 +81,4 @@ The paid kit adds: 60 labeled cases across 6 error classes, the one-page report 
 
 ## License
 
-MIT for the code in this repository. See `LICENSE`.
+MIT. See `LICENSE`.

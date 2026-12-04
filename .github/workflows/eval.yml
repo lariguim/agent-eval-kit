@@ -1,0 +1,37 @@
+name: eval
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  agent-eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Harness self-test
+        run: python3 -m unittest discover -s tests -v
+      - name: Evaluate agent
+        if: ${{ env.AGENT_URL != '' }}
+        env:
+          AGENT_URL: ${{ secrets.AGENT_URL }}
+          AGENT_MODEL: ${{ secrets.AGENT_MODEL }}
+          AGENT_KEY: ${{ secrets.AGENT_KEY }}
+        run: |
+          python3 eval_harness.py --cases cases/cases-60.jsonl --mode http \
+            --holdout 0.3 --repeat 2 --fail-under 0.80 --output report.json
+      - name: Build the one-page report
+        if: ${{ env.AGENT_URL != '' }}
+        env:
+          AGENT_URL: ${{ secrets.AGENT_URL }}
+        run: python3 report.py report.json --out report.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-report
+          path: |
+            report.json
+            report.md

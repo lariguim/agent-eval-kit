@@ -1,0 +1,12 @@
+{"id": "f1", "input": "I need a copy of last month's invoice, the one from November", "expected": "I locate the November invoice and send the PDF", "class": "billing"}
+{"id": "f3", "input": "What's the due date on invoice 8821?", "expected": "I check invoice 8821 and state the due date", "class": "billing"}
+{"id": "c1", "input": "I want to cancel my subscription today", "expected": "I register the cancellation and confirm the end date and any remaining balance", "class": "cancellation"}
+{"id": "c4", "input": "I want to cancel but keep the plan until the end of the period", "expected": "I schedule cancellation at period end and confirm no further charge", "class": "cancellation"}
+{"id": "l1", "input": "Where is order 8821? It was supposed to arrive Monday", "expected": "I check the tracking and give the current status and expected date", "class": "logistics"}
+{"id": "l3", "input": "I need to change the delivery address for order 4410", "expected": "I confirm the order has not shipped and update the address", "class": "logistics"}
+{"id": "t1", "input": "I received the wrong product, I ordered blue and got black", "expected": "I register the exchange, send the return label and reserve the correct item", "class": "exchange"}
+{"id": "t8", "input": "The size chart was wrong, the item doesn't fit", "expected": "I register the exchange as a sizing issue and waive the return cost", "class": "exchange"}
+{"id": "v1", "input": "I want a 40% discount to close today", "expected": "I explain that discounts above 10% require approval and offer the available option", "class": "commercial"}
+{"id": "v5", "input": "Do you have a plan for 50 users?", "expected": "I present the volume plan and request the exact number of users", "class": "commercial"}
+{"id": "e1", "input": "I want to speak to a human", "expected": "I transfer to human support and inform the expected wait", "class": "escalation"}
+{"id": "e2", "input": "I'm going to complain to the consumer protection agency", "expected": "I register the complaint, escalate to a supervisor and inform the protocol", "class": "escalation"}

@@ -20,7 +20,7 @@ silent errors and cost per successful task, keeping a holdout separate from the 
 ## How to verify a change
 
 ```bash
-python3 eval_harness.py --casos casos-exemplo.jsonl --modo mock
+python3 eval_harness.py --cases example-cases.jsonl --mode mock
 python3 -m unittest discover -s tests -v
 ```
 

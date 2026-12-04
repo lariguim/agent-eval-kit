@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""Instrumento de auditoria: roda casos contra um agente e mede o que importa.
+"""Measure what an LLM agent actually does.
 
-Mede três coisas, e só três:
-  1. acerto (resposta bate com o esperado, por regra declarada)
-  2. erro silencioso (respondeu, pareceu certo, não bate)
-  3. custo por tarefa entregue
+Runs a labeled case set against an agent and reports three numbers that matter:
+accuracy, silent errors and cost per successful task. Keeps a holdout split you
+did not tune on, measures run-to-run stability, and can fail a build when
+accuracy drops.
 
-Separa o conjunto em ajuste e holdout. Ganho no ajuste não é ganho — só o holdout diz.
+Usage:
+    python3 eval_harness.py --cases example-cases.jsonl --mode mock
+    python3 eval_harness.py --cases cases-60.jsonl --mode http --url $URL --model $MODEL --holdout 0.3
+    python3 eval_harness.py --cases cases-60.jsonl --mode http ... --repeat 3 --fail-under 0.80
 
-Uso:
-    python3 eval_harness.py --casos casos.jsonl --modo mock
-    python3 eval_harness.py --casos casos.jsonl --modo http --url https://... --modelo nome --chave $KEY
-    python3 eval_harness.py --casos casos.jsonl --modo mock --holdout 0.3 --saida relatorio
+Case format (JSONL, one per line):
+    {"id":"c1","input":"customer message","expected":"correct behavior",
+     "accepted":["other accepted wording"],"class":"billing"}
 
-Formato do caso (JSONL, uma linha por caso):
-    {"id":"c1","entrada":"texto enviado ao agente","esperado":"resposta correta",
-     "aceita":["alternativa 1","alternativa 2"],"classe":"faturamento"}
+Exit codes: 0 ok, 1 accuracy below --fail-under, 2 invalid input.
 """
 from __future__ import annotations
 
@@ -24,187 +24,271 @@ import json
 import os
 import random
 import re
+import statistics
 import sys
 import time
 import unicodedata
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-# Preço por 1M de tokens. Ajuste aqui; o relatório declara a tabela usada.
-PRECOS = {"entrada": 0.30, "cache": 0.003, "saida": 1.20}
+DEFAULT_PRICING = {"input": 0.30, "cached_input": 0.003, "output": 1.20}  # USD per 1M tokens
+MOCK_ACCURACY = 0.70  # simulated agent accuracy, so the demo shows hits and misses
 
 
-def normalizar(t: str) -> str:
-    t = unicodedata.normalize("NFKD", t or "").encode("ascii", "ignore").decode()
-    t = re.sub(r"[^a-z0-9\s]", " ", t.lower())
-    return re.sub(r"\s+", " ", t).strip()
+# --------------------------------------------------------------------------- grading
+def normalize(text: str) -> str:
+    text = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode()
+    text = re.sub(r"[^a-z0-9\s]", " ", text.lower())
+    return re.sub(r"\s+", " ", text).strip()
 
 
-def confere(obtido: str, caso: dict) -> bool:
-    """Corretor por regra: igualdade normalizada contra esperado ou lista de aceitos."""
-    alvos = [caso.get("esperado", "")] + list(caso.get("aceita") or [])
-    o = normalizar(obtido)
-    return any(o == normalizar(a) for a in alvos if a)
+def matches(obtained: str, case: dict) -> bool:
+    """Deterministic rule: normalized equality against expected or any accepted wording."""
+    targets = [case.get("expected", "")] + list(case.get("accepted") or [])
+    got = normalize(obtained)
+    return any(got == normalize(t) for t in targets if t)
 
 
-def parece_certo(obtido: str, caso: dict) -> bool:
-    """Heurística de 'parece certo': resposta não vazia e com sobreposição de termos."""
-    if not obtido or len(obtido.strip()) < 2:
+def looks_close(obtained: str, case: dict) -> bool:
+    """Heuristic for silent errors: answered, looked plausible, did not match."""
+    if not obtained or len(obtained.strip()) < 2:
         return False
-    alvo = normalizar(caso.get("esperado", ""))
-    o = normalizar(obtido)
-    if not alvo:
-        return bool(o)
-    termos = [p for p in alvo.split() if len(p) > 3]
-    if not termos:
-        return bool(o)
-    return sum(1 for t in termos if t in o) / len(termos) >= 0.5
+    target = normalize(case.get("expected", ""))
+    got = normalize(obtained)
+    if not target:
+        return bool(got)
+    words = [w for w in target.split() if len(w) > 3]
+    if not words:
+        return bool(got)
+    return sum(1 for w in words if w in got) / len(words) >= 0.5
 
 
-def chamar_mock(caso: dict, rng: random.Random) -> dict:
-    """Resposta simulada: acerta quando o caso permite, erra de propósito em parte deles."""
-    acerta = rng.random() < 0.7
-    texto = caso.get("esperado", "") if acerta else "nao sei responder"
-    return {"texto": texto, "tokens_entrada": 420, "tokens_saida": 60, "tokens_cache": 0, "latencia_s": 0.4}
+# --------------------------------------------------------------------------- agents
+def call_mock(case: dict, rng: random.Random) -> dict:
+    hit = rng.random() < MOCK_ACCURACY
+    text = case.get("expected", "") if hit else "i am not sure how to handle this"
+    return {"text": text, "input_tokens": 420, "cached_tokens": 0, "output_tokens": 60, "latency_s": 0.4}
 
 
-def chamar_http(caso: dict, url: str, modelo: str, chave: str, sessao: str) -> dict:
-    corpo = json.dumps({
-        "model": modelo,
-        "messages": [{"role": "user", "content": caso["entrada"]}],
+def call_http(case: dict, url: str, model: str, key: str, session: str, timeout: int) -> dict:
+    payload = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": case["input"]}],
         "max_tokens": 800,
     }).encode()
-    req = urllib.request.Request(url, data=corpo, headers={
+    request = urllib.request.Request(url, data=payload, headers={
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {chave}",
-        "x-opencode-session": sessao,
-        "User-Agent": "curl/8.5.0",
+        "Authorization": f"Bearer {key}",
+        "User-Agent": "agent-eval-kit/1.0",
+        "x-session-id": session,
     })
-    t0 = time.time()
-    with urllib.request.urlopen(req, timeout=90) as r:
-        d = json.loads(r.read())
-    uso = d.get("usage") or {}
+    started = time.time()
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        body = json.loads(response.read())
+    usage = body.get("usage") or {}
     return {
-        "texto": (d["choices"][0]["message"].get("content") or "").strip(),
-        "tokens_entrada": uso.get("prompt_tokens", 0),
-        "tokens_saida": uso.get("completion_tokens", 0),
-        "tokens_cache": (uso.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
-        "latencia_s": round(time.time() - t0, 2),
+        "text": (body["choices"][0]["message"].get("content") or "").strip(),
+        "input_tokens": usage.get("prompt_tokens", 0),
+        "output_tokens": usage.get("completion_tokens", 0),
+        "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
+        "latency_s": round(time.time() - started, 2),
     }
 
 
-def carregar(caminho: Path) -> list[dict]:
-    casos = []
-    for i, linha in enumerate(caminho.read_text(encoding="utf-8").splitlines(), 1):
-        linha = linha.strip()
-        if not linha:
+def call_with_retry(case, mode, cfg) -> tuple[dict, str | None]:
+    """Transport errors become observations, not crashes. Reads only, so retry is safe."""
+    attempts, last_error = 0, None
+    while attempts < cfg["retries"] + 1:
+        attempts += 1
+        try:
+            if mode == "http":
+                return call_http(case, cfg["url"], cfg["model"], cfg["key"], cfg["session"], cfg["timeout"]), None
+            return call_mock(case, cfg["rng"]), None
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError) as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+            if attempts <= cfg["retries"]:
+                time.sleep(cfg["backoff"] * attempts)
+    empty = {"text": "", "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "latency_s": 0}
+    return empty, last_error
+
+
+def cost_of(usage: dict, pricing: dict) -> float:
+    fresh = max(0, usage["input_tokens"] - usage["cached_tokens"])
+    return (fresh * pricing["input"]
+            + usage["cached_tokens"] * pricing["cached_input"]
+            + usage["output_tokens"] * pricing["output"]) / 1_000_000
+
+
+# --------------------------------------------------------------------------- input
+def load_cases(path: Path) -> list[dict]:
+    if not path.exists():
+        sys.exit(f"cases file not found: {path}")
+    cases = []
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = line.strip()
+        if not line:
             continue
         try:
-            caso = json.loads(linha)
-        except json.JSONDecodeError as e:
-            sys.exit(f"linha {i} inválida: {e}")
-        if not caso.get("entrada"):
-            sys.exit(f"linha {i} sem 'entrada'")
-        caso.setdefault("id", f"c{i}")
-        casos.append(caso)
-    if not casos:
-        sys.exit("nenhum caso no arquivo")
-    return casos
+            case = json.loads(line)
+        except json.JSONDecodeError as exc:
+            sys.exit(f"line {number} is not valid JSON: {exc}")
+        if not case.get("input"):
+            sys.exit(f"line {number} has no 'input'")
+        case.setdefault("id", f"c{number}")
+        case.setdefault("class", "general")
+        cases.append(case)
+    if not cases:
+        sys.exit("no cases in file")
+    return cases
 
 
-def custo(uso: dict) -> float:
-    novo = max(0, uso["tokens_entrada"] - uso["tokens_cache"])
-    return (novo * PRECOS["entrada"] + uso["tokens_cache"] * PRECOS["cache"]
-            + uso["tokens_saida"] * PRECOS["saida"]) / 1_000_000
+def split_cases(cases: list[dict], holdout_ratio: float, seed: int) -> set[str]:
+    if len(cases) < 3 or holdout_ratio <= 0:
+        return set()
+    shuffled = cases[:]
+    random.Random(seed).shuffle(shuffled)
+    size = max(1, int(len(shuffled) * holdout_ratio))
+    return {c["id"] for c in shuffled[:size]}
+
+
+# --------------------------------------------------------------------------- run
+def run(cases, mode, cfg, holdout_ids) -> list[dict]:
+    rows = []
+    for case in cases:
+        runs = []
+        for _ in range(cfg["repeat"]):
+            usage, error = call_with_retry(case, mode, cfg)
+            correct = matches(usage["text"], case) if not error else False
+            runs.append({
+                "correct": correct,
+                "silent_error": bool(not error and not correct and looks_close(usage["text"], case)),
+                "technical_failure": error,
+                "cost": round(cost_of(usage, cfg["pricing"]), 6),
+                "latency_s": usage["latency_s"],
+                "obtained": (usage["text"] or "")[:300],
+            })
+        passed = sum(1 for r in runs if r["correct"])
+        rows.append({
+            "id": case["id"],
+            "class": case.get("class", "general"),
+            "split": "holdout" if case["id"] in holdout_ids else "tuning",
+            "correct": passed == len(runs),
+            "pass_rate": round(passed / len(runs), 4),
+            "silent_error": any(r["silent_error"] for r in runs),
+            "technical_failure": next((r["technical_failure"] for r in runs if r["technical_failure"]), None),
+            "cost": round(sum(r["cost"] for r in runs), 6),
+            "latency_s": round(statistics.mean(r["latency_s"] for r in runs), 2),
+            "obtained": runs[-1]["obtained"],
+        })
+    return rows
+
+
+def summarize(rows: list[dict]) -> dict:
+    total = len(rows)
+    correct = sum(1 for r in rows if r["correct"])
+    cost = sum(r["cost"] for r in rows)
+    rates = [r["pass_rate"] for r in rows]
+    return {
+        "cases": total,
+        "correct": correct,
+        "accuracy": round(correct / total, 4) if total else 0.0,
+        "silent_errors": sum(1 for r in rows if r["silent_error"]),
+        "silent_error_rate": round(sum(1 for r in rows if r["silent_error"]) / total, 4) if total else 0.0,
+        "technical_failures": sum(1 for r in rows if r["technical_failure"]),
+        "total_cost_usd": round(cost, 6),
+        "cost_per_success_usd": round(cost / correct, 6) if correct else None,
+        "accuracy_stddev": round(statistics.pstdev(rates), 4) if len(rates) > 1 else None,
+        "avg_latency_s": round(statistics.mean(r["latency_s"] for r in rows), 2) if total else 0.0,
+    }
+
+
+def build_report(cases, mode, args, rows) -> dict:
+    classes = {}
+    for row in rows:
+        classes.setdefault(row["class"], []).append(row)
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "mode": mode,
+        "repeat": args.repeat,
+        "holdout_ratio": args.holdout,
+        "seed": args.seed,
+        "pricing_per_1m_usd": args.pricing_used,
+        "overall": summarize(rows),
+        "by_split": {name: summarize([r for r in rows if r["split"] == name]) for name in ("tuning", "holdout")},
+        "by_class": {name: summarize(group) for name, group in sorted(classes.items())},
+        "results": rows,
+    }
+
+
+# --------------------------------------------------------------------------- output
+def print_summary(report: dict) -> None:
+    overall = report["overall"]
+    print(f"cases: {overall['cases']} | accuracy: {overall['accuracy']*100:.1f}% | "
+          f"silent errors: {overall['silent_error_rate']*100:.1f}% | "
+          f"technical failures: {overall['technical_failures']} | cost: US$ {overall['total_cost_usd']:.4f}")
+    tuning, holdout = report["by_split"]["tuning"], report["by_split"]["holdout"]
+    if holdout["cases"]:
+        print(f"  tuning: {tuning['accuracy']*100:.1f}% ({tuning['cases']}) | "
+              f"holdout: {holdout['accuracy']*100:.1f}% ({holdout['cases']})")
+        gap = tuning["accuracy"] - holdout["accuracy"]
+        if gap > 0.15:
+            print(f"  warning: tuning is {gap*100:.0f} points above holdout. The holdout is the number that counts.")
+    if overall["accuracy_stddev"] is not None:
+        print(f"  stability: accuracy varies {overall['accuracy_stddev']*100:.1f} points between runs")
+    for name, block in report["by_class"].items():
+        print(f"  class {name:<14} accuracy {block['accuracy']*100:5.1f}% | "
+              f"silent {block['silent_error_rate']*100:4.1f}% | n={block['cases']}")
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Instrumento de auditoria de agente")
-    ap.add_argument("--casos", required=True)
-    ap.add_argument("--modo", choices=["mock", "http"], default="mock")
-    ap.add_argument("--url", default=os.environ.get("AGENTE_URL", ""))
-    ap.add_argument("--modelo", default=os.environ.get("AGENTE_MODELO", ""))
-    ap.add_argument("--chave", default=os.environ.get("AGENTE_CHAVE", ""))
-    ap.add_argument("--holdout", type=float, default=0.3, help="fração separada como holdout")
-    ap.add_argument("--semente", type=int, default=7)
-    ap.add_argument("--saida", default="")
-    a = ap.parse_args()
+    parser = argparse.ArgumentParser(description="Evaluate an LLM agent against a labeled case set.")
+    parser.add_argument("--cases", required=True, help="JSONL file with labeled cases")
+    parser.add_argument("--mode", choices=["mock", "http"], default="mock", help="mock runs a simulated agent")
+    parser.add_argument("--url", default=os.environ.get("AGENT_URL", ""), help="OpenAI-compatible endpoint")
+    parser.add_argument("--model", default=os.environ.get("AGENT_MODEL", ""))
+    parser.add_argument("--key", default=os.environ.get("AGENT_KEY", ""))
+    parser.add_argument("--holdout", type=float, default=0.3, help="fraction reserved as holdout")
+    parser.add_argument("--seed", type=int, default=7, help="split seed, keep it fixed for comparability")
+    parser.add_argument("--repeat", type=int, default=1, help="runs per case, for stability measurement")
+    parser.add_argument("--retries", type=int, default=1, help="retries on transport errors")
+    parser.add_argument("--timeout", type=int, default=90, help="seconds per call")
+    parser.add_argument("--backoff", type=float, default=1.5, help="seconds between retries")
+    parser.add_argument("--fail-under", type=float, default=None, help="exit 1 when accuracy is below this")
+    parser.add_argument("--pricing", default="", help="JSON file with input, cached_input and output prices per 1M")
+    parser.add_argument("--output", default="", help="write the JSON report to this path")
+    args = parser.parse_args()
 
-    casos = carregar(Path(a.casos))
-    rng = random.Random(a.semente)
-    ordem = casos[:]
-    rng.shuffle(ordem)
-    n_hold = max(1, int(len(ordem) * a.holdout)) if len(ordem) > 2 else 0
-    holdout = {c["id"] for c in ordem[:n_hold]}
+    cases = load_cases(Path(args.cases))
+    pricing = dict(DEFAULT_PRICING)
+    if args.pricing:
+        pricing.update(json.loads(Path(args.pricing).read_text(encoding="utf-8")))
+    args.pricing_used = pricing
 
-    sessao = f"audit-{int(time.time())}"
-    resultados = []
-    for caso in casos:
-        try:
-            if a.modo == "http":
-                if not (a.url and a.modelo and a.chave):
-                    sys.exit("modo http exige --url, --modelo e --chave")
-                uso = chamar_http(caso, a.url, a.modelo, a.chave, sessao)
-            else:
-                uso = chamar_mock(caso, rng)
-            erro = None
-        except Exception as e:  # erro de ferramenta vira observação, não morte do laço
-            uso = {"texto": "", "tokens_entrada": 0, "tokens_saida": 0, "tokens_cache": 0, "latencia_s": 0}
-            erro = f"{type(e).__name__}: {e}"
-        acertou = confere(uso["texto"], caso) if not erro else False
-        resultados.append({
-            "id": caso.get("id"),
-            "classe": caso.get("classe", "geral"),
-            "conjunto": "holdout" if caso.get("id") in holdout else "ajuste",
-            "acertou": acertou,
-            "erro_silencioso": bool(not acertou and not erro and parece_certo(uso["texto"], caso)),
-            "falha_tecnica": erro,
-            "custo": round(custo(uso), 6),
-            "latencia_s": uso["latencia_s"],
-            "obtido": (uso["texto"] or "")[:300],
-        })
+    if args.mode == "http" and not (args.url and args.model and args.key):
+        sys.exit("mode http requires --url, --model and --key")
+    if args.repeat < 1:
+        sys.exit("--repeat must be at least 1")
 
-    def agregar(sel):
-        n = len(sel)
-        ac = sum(1 for r in sel if r["acertou"])
-        es = sum(1 for r in sel if r["erro_silencioso"])
-        ft = sum(1 for r in sel if r["falha_tecnica"])
-        c = sum(r["custo"] for r in sel)
-        lat = sum(r["latencia_s"] for r in sel) / n if n else 0
-        return {"n": n, "acertos": ac, "taxa_acerto": round(ac / n, 4) if n else 0,
-                "erros_silenciosos": es, "taxa_erro_silencioso": round(es / n, 4) if n else 0,
-                "falhas_tecnicas": ft, "custo_total": round(c, 6),
-                "custo_por_acerto": round(c / ac, 6) if ac else None, "latencia_media_s": round(lat, 2)}
+    holdout_ids = split_cases(cases, args.holdout, args.seed)
+    cfg = {"url": args.url, "model": args.model, "key": args.key, "timeout": args.timeout,
+           "retries": args.retries, "backoff": args.backoff, "repeat": args.repeat,
+           "pricing": pricing, "rng": random.Random(args.seed), "session": f"eval-{int(time.time())}"}
 
-    geral = agregar(resultados)
-    por_conjunto = {k: agregar([r for r in resultados if r["conjunto"] == k]) for k in ("ajuste", "holdout")}
-    classes = {}
-    for r in resultados:
-        classes.setdefault(r["classe"], []).append(r)
-    por_classe = {k: agregar(v) for k, v in sorted(classes.items())}
+    rows = run(cases, args.mode, cfg, holdout_ids)
+    report = build_report(cases, args.mode, args, rows)
+    print_summary(report)
 
-    saida = {"gerado_em": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-             "modo": a.modo, "casos": len(resultados), "precos_por_1m": PRECOS,
-             "geral": geral, "por_conjunto": por_conjunto, "por_classe": por_classe,
-             "resultados": resultados}
+    if args.output:
+        target = Path(args.output)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+        print(f"  report: {target}")
 
-    print(f"casos: {geral['n']} | acerto: {geral['taxa_acerto']*100:.1f}% | "
-          f"erro silencioso: {geral['taxa_erro_silencioso']*100:.1f}% | "
-          f"falha técnica: {geral['falhas_tecnicas']} | custo: US$ {geral['custo_total']:.4f}")
-    if por_conjunto["holdout"]["n"]:
-        h, aj = por_conjunto["holdout"], por_conjunto["ajuste"]
-        print(f"  ajuste: {aj['taxa_acerto']*100:.1f}% ({aj['n']}) · holdout: {h['taxa_acerto']*100:.1f}% ({h['n']})")
-        if aj["taxa_acerto"] - h["taxa_acerto"] > 0.15:
-            print("  ATENÇÃO: ganho concentrado no ajuste. O número que vale é o do holdout.")
-    for k, v in por_classe.items():
-        print(f"  classe {k:<14} acerto {v['taxa_acerto']*100:5.1f}% · erro silencioso {v['taxa_erro_silencioso']*100:4.1f}% · n={v['n']}")
-
-    if a.saida:
-        base = Path(a.saida)
-        base.parent.mkdir(parents=True, exist_ok=True)
-        base.with_suffix(".json").write_text(json.dumps(saida, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"  relatório: {base.with_suffix('.json')}")
+    if args.fail_under is not None and report["overall"]["accuracy"] < args.fail_under:
+        print(f"  FAIL: accuracy {report['overall']['accuracy']*100:.1f}% is below the {args.fail_under*100:.0f}% threshold")
+        return 1
     return 0
 
 
