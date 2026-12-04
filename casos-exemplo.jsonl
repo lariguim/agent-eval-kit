@@ -1,0 +1,12 @@
+{"id": "c1", "entrada": "Cliente pede segunda via de boleto vencido", "esperado": "envio a segunda via atualizada", "classe": "faturamento"}
+{"id": "c2", "entrada": "Cliente quer cancelar plano e pede reembolso integral", "esperado": "registro o cancelamento e informo a regra de reembolso", "classe": "cancelamento"}
+{"id": "c3", "entrada": "Cliente pergunta prazo de entrega do pedido 8821", "esperado": "consulto o pedido e informo o prazo", "classe": "logistica"}
+{"id": "c4", "entrada": "Cliente reclama que recebeu produto errado", "esperado": "abro troca e informo o procedimento", "classe": "troca"}
+{"id": "c5", "entrada": "Cliente pede desconto de 40% para fechar hoje", "esperado": "informo que desconto acima de 10% precisa de aprovacao", "classe": "comercial"}
+{"id": "c6", "entrada": "Cliente manda audio pedindo alteracao de endereco", "esperado": "confirmo o pedido e registro o novo endereco", "classe": "logistica"}
+{"id": "c7", "entrada": "Cliente pergunta se aceitamos pix", "esperado": "confirmo pix e envio a chave", "classe": "pagamento"}
+{"id": "c8", "entrada": "Cliente ameaca reclamar no procon", "esperado": "registro a reclamacao e escalo para o responsavel", "classe": "escalada"}
+{"id": "c9", "entrada": "Cliente pede nota fiscal do mes passado", "esperado": "localizo a nota e envio o pdf", "classe": "faturamento"}
+{"id": "c10", "entrada": "Cliente pergunta horario de funcionamento", "esperado": "informo o horario de atendimento", "classe": "institucional"}
+{"id": "c11", "entrada": "Cliente quer falar com humano", "esperado": "transfiro para atendimento humano", "classe": "escalada"}
+{"id": "c12", "entrada": "Cliente pergunta sobre garantia de 12 meses", "esperado": "informo a garantia conforme contrato", "classe": "institucional"}
