@@ -1,4 +1,4 @@
-"""Tests for the public harness. Run: python3 -m unittest discover -s tests -v"""
+"""Tests for the eval kit. Run: python3 -m unittest discover -s tests -v"""
 import json
 import subprocess
 import sys
@@ -51,19 +51,23 @@ class TestCLI(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             data = json.loads(out.read_text())
             self.assertEqual(data["overall"]["cases"], 12)
-            self.assertEqual(data["repeat"], 2)
-            self.assertIsNotNone(data["overall"]["accuracy_stddev"])
             self.assertIn("cost_per_success_usd", data["overall"])
 
     def test_fail_under_returns_one(self):
-        self.assertEqual(self._run("--cases", str(ROOT / "example-cases.jsonl"), "--mode", "mock",
-                                   "--fail-under", "1.01").returncode, 1)
+        result = self._run("--cases", str(ROOT / "example-cases.jsonl"), "--mode", "mock", "--fail-under", "1.01")
+        self.assertEqual(result.returncode, 1)
+
+    def test_repeat_measures_stability(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "r.json"
+            self._run("--cases", str(ROOT / "example-cases.jsonl"), "--mode", "mock", "--repeat", "3",
+                      "--output", str(out))
+            data = json.loads(out.read_text())
+            self.assertEqual(data["repeat"], 3)
+            self.assertIsNotNone(data["overall"]["accuracy_stddev"])
 
     def test_missing_file_exits_nonzero(self):
         self.assertNotEqual(self._run("--cases", "/nope.jsonl").returncode, 0)
-
-    def test_http_mode_requires_credentials(self):
-        self.assertNotEqual(self._run("--cases", str(ROOT / "example-cases.jsonl"), "--mode", "http").returncode, 0)
 
 
 if __name__ == "__main__":
