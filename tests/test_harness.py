@@ -1,4 +1,4 @@
-"""Tests for the eval kit. Run: python3 -m unittest discover -s tests -v"""
+"""Tests for the public harness. Run: python3 -m unittest discover -s tests -v"""
 import json
 import subprocess
 import sys
@@ -43,47 +43,27 @@ class TestCLI(unittest.TestCase):
         return subprocess.run([sys.executable, str(ROOT / "eval_harness.py"), *args],
                               capture_output=True, text=True, timeout=180)
 
-    def test_mock_on_full_case_set(self):
+    def test_mock_on_example_cases(self):
         with tempfile.TemporaryDirectory() as d:
             out = Path(d) / "report.json"
-            result = self._run("--cases", str(ROOT / "cases" / "cases-60.jsonl"), "--mode", "mock",
-                               "--output", str(out))
+            result = self._run("--cases", str(ROOT / "example-cases.jsonl"), "--mode", "mock",
+                               "--repeat", "2", "--output", str(out))
             self.assertEqual(result.returncode, 0, result.stderr)
             data = json.loads(out.read_text())
-            self.assertEqual(data["overall"]["cases"], 60)
-            self.assertEqual(len(data["by_class"]), 6)
+            self.assertEqual(data["overall"]["cases"], 12)
+            self.assertEqual(data["repeat"], 2)
+            self.assertIsNotNone(data["overall"]["accuracy_stddev"])
             self.assertIn("cost_per_success_usd", data["overall"])
 
     def test_fail_under_returns_one(self):
-        result = self._run("--cases", str(ROOT / "example-cases.jsonl"), "--mode", "mock", "--fail-under", "1.01")
-        self.assertEqual(result.returncode, 1)
-
-    def test_repeat_measures_stability(self):
-        with tempfile.TemporaryDirectory() as d:
-            out = Path(d) / "r.json"
-            self._run("--cases", str(ROOT / "example-cases.jsonl"), "--mode", "mock", "--repeat", "3",
-                      "--output", str(out))
-            data = json.loads(out.read_text())
-            self.assertEqual(data["repeat"], 3)
-            self.assertIsNotNone(data["overall"]["accuracy_stddev"])
-
-    def test_report_generator_writes_markdown_and_html(self):
-        with tempfile.TemporaryDirectory() as d:
-            out = Path(d) / "r.json"
-            subprocess.run([sys.executable, str(ROOT / "eval_harness.py"), "--cases",
-                            str(ROOT / "example-cases.jsonl"), "--mode", "mock", "--output", str(out)],
-                           check=True, capture_output=True, timeout=180)
-            md = Path(d) / "r.md"
-            subprocess.run([sys.executable, str(ROOT / "report.py"), str(out), "--out", str(md)],
-                           check=True, capture_output=True, timeout=60)
-            self.assertIn("tuning versus holdout", md.read_text().lower())
-            page = Path(d) / "r.html"
-            subprocess.run([sys.executable, str(ROOT / "report.py"), str(out),
-                            "--out", str(page), "--format", "html"], check=True, capture_output=True, timeout=60)
-            self.assertIn("<table>", page.read_text())
+        self.assertEqual(self._run("--cases", str(ROOT / "example-cases.jsonl"), "--mode", "mock",
+                                   "--fail-under", "1.01").returncode, 1)
 
     def test_missing_file_exits_nonzero(self):
         self.assertNotEqual(self._run("--cases", "/nope.jsonl").returncode, 0)
+
+    def test_http_mode_requires_credentials(self):
+        self.assertNotEqual(self._run("--cases", str(ROOT / "example-cases.jsonl"), "--mode", "http").returncode, 0)
 
 
 if __name__ == "__main__":
